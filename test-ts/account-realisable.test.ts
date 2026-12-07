@@ -303,6 +303,142 @@ describe("Account - realisable capacity & rescue", () => {
     });
   });
 
+  describe("balance reservation across separate calls", () => {
+    const hundred = parseUnits("100");
+    let balanceBacked: string;
+    let transferBacked: string;
+
+    // balance = 100, toVote = 100 on two groups. Only one of them is backed
+    // by the balance, the other one by votes still to be revoked elsewhere.
+    beforeEach(async () => {
+      [balanceBacked, transferBacked] = groupAddresses;
+      await activateGroupWithAmount(groupAddresses[2], "100");
+      await account
+        .connect(manager)
+        .scheduleTransfer([groupAddresses[2]], [hundred], [transferBacked], [hundred]);
+      await account.connect(manager).scheduleVotes([balanceBacked], [hundred], { value: hundred });
+    });
+
+    async function withdrawImmediately(group: string) {
+      return account.withdraw(
+        beneficiary.address,
+        group,
+        ADDRESS_ZERO,
+        ADDRESS_ZERO,
+        ADDRESS_ZERO,
+        ADDRESS_ZERO,
+        0
+      );
+    }
+
+    it("rejects a withdrawal that needs balance another group already reserved", async () => {
+      await account
+        .connect(manager)
+        .scheduleWithdrawals(beneficiary.address, [balanceBacked], [hundred]);
+      expect(await account.totalReservedBalance()).to.equal(hundred);
+      expect(await account.getRealisableCeloForGroup(transferBacked)).to.equal(0);
+
+      await expect(
+        account.connect(manager).scheduleWithdrawals(nonOwner.address, [transferBacked], [hundred])
+      ).revertedWith(`WithdrawalAmountTooHigh("${transferBacked}", 0, ${hundred})`);
+    });
+
+    it("keeps reserved balance out of activateAndVote for another group", async () => {
+      const ten = parseUnits("10");
+      await account.connect(manager).scheduleVotes([transferBacked], [ten], { value: ten });
+      await account
+        .connect(manager)
+        .scheduleWithdrawals(beneficiary.address, [balanceBacked], [hundred]);
+
+      await activateOnGroup(transferBacked, ten.toString());
+
+      expect(await hre.ethers.provider.getBalance(account.address)).to.equal(hundred);
+      expect(await account.scheduledVotesForGroup(transferBacked)).to.equal(hundred);
+
+      const before = await hre.ethers.provider.getBalance(beneficiary.address);
+      await withdrawImmediately(balanceBacked);
+      expect(await hre.ethers.provider.getBalance(beneficiary.address)).to.equal(
+        before.add(hundred)
+      );
+    });
+
+    it("activateAndVote for another group is a no-op when all balance is reserved", async () => {
+      await account
+        .connect(manager)
+        .scheduleWithdrawals(beneficiary.address, [balanceBacked], [hundred]);
+
+      await account.activateAndVote(transferBacked, ADDRESS_ZERO, ADDRESS_ZERO);
+
+      expect(await hre.ethers.provider.getBalance(account.address)).to.equal(hundred);
+      expect(await account.scheduledVotesForGroup(transferBacked)).to.equal(hundred);
+      expect(await account.votesForGroup(transferBacked)).to.equal(0);
+    });
+
+    it("releases the reservation once the withdrawal is paid", async () => {
+      await account
+        .connect(manager)
+        .scheduleWithdrawals(beneficiary.address, [balanceBacked], [hundred]);
+      await withdrawImmediately(balanceBacked);
+
+      expect(await account.totalReservedBalance()).to.equal(0);
+      expect(await account.reservedBalanceForGroup(balanceBacked)).to.equal(0);
+
+      // Fresh balance is free again for the other group.
+      await account.connect(manager).scheduleVotes([transferBacked], [hundred], { value: hundred });
+      await account
+        .connect(manager)
+        .scheduleWithdrawals(nonOwner.address, [transferBacked], [hundred]);
+      expect(await account.totalReservedBalance()).to.equal(hundred);
+    });
+
+    it("keeps the rest reserved when one of two withdrawals from a group is paid", async () => {
+      const fifty = parseUnits("50");
+      await account
+        .connect(manager)
+        .scheduleWithdrawals(beneficiary.address, [balanceBacked], [fifty]);
+      await account
+        .connect(manager)
+        .scheduleWithdrawals(nonOwner.address, [balanceBacked], [fifty]);
+
+      await withdrawImmediately(balanceBacked);
+
+      expect(await account.reservedBalanceForGroup(balanceBacked)).to.equal(fifty);
+      expect(await account.totalReservedBalance()).to.equal(fifty);
+      expect(await account.getRealisableCeloForGroup(transferBacked)).to.equal(0);
+    });
+
+    it("releases the reservation when a transfer nets the group's toVote away", async () => {
+      // Vote what is scheduled so far, then add balance-backed toVote on top.
+      await activateGroupWithAmount(balanceBacked, "100");
+      await account.connect(manager).scheduleVotes([balanceBacked], [hundred], { value: hundred });
+      await account
+        .connect(manager)
+        .scheduleWithdrawals(beneficiary.address, [balanceBacked], [hundred]);
+      expect(await account.reservedBalanceForGroup(balanceBacked)).to.equal(hundred);
+
+      // toRevoke 100 nets against toVote 100, the withdrawal is left to the votes.
+      await account
+        .connect(manager)
+        .scheduleTransfer([balanceBacked], [hundred], [transferBacked], [hundred]);
+
+      expect(await account.scheduledVotesForGroup(balanceBacked)).to.equal(0);
+      expect(await account.reservedBalanceForGroup(balanceBacked)).to.equal(0);
+      expect(await account.totalReservedBalance()).to.equal(0);
+    });
+
+    it("releases the reservation when the group's toVote is voted", async () => {
+      await account
+        .connect(manager)
+        .scheduleWithdrawals(beneficiary.address, [balanceBacked], [hundred]);
+      await activateOnGroup(balanceBacked, hundred.toString());
+
+      expect(await account.totalReservedBalance()).to.equal(0);
+      // The withdrawal is now covered by the votes just cast.
+      expect(await account.getRealisableCeloForGroup(balanceBacked)).to.equal(0);
+      expect(await account.votesForGroup(balanceBacked)).to.equal(hundred);
+    });
+  });
+
   describe("#rescueScheduledWithdrawal() - permissionless deficit rescue", () => {
     async function setupScheduledWithdrawal(amount: string): Promise<void> {
       await activateGroupWithAmount(groupAddresses[0], amount);
