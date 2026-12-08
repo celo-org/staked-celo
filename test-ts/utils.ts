@@ -89,6 +89,50 @@ export async function impersonateAccount(address: string) {
   await hre.network.provider.send("hardhat_impersonateAccount", [address]);
 }
 
+/**
+ * Calls `Account.withdraw` with the Election hints needed to revoke
+ * `revokeAmount` (pending votes first, then active, as Account does).
+ */
+export async function withdrawWithHints(
+  account: Account,
+  election: ElectionWrapper,
+  beneficiary: string,
+  group: string,
+  revokeAmount: EthersBigNumber
+) {
+  if (revokeAmount.isZero()) {
+    return account.withdraw(
+      beneficiary,
+      group,
+      ADDRESS_ZERO,
+      ADDRESS_ZERO,
+      ADDRESS_ZERO,
+      ADDRESS_ZERO,
+      0
+    );
+  }
+  const total = new BigNumberJs(revokeAmount.toString());
+  const { pending } = await election.getVotesForGroupByAccount(account.address, group);
+  const fromPending = BigNumberJs.min(pending, total);
+  const afterPending = await election.findLesserAndGreaterAfterVote(group, fromPending.negated());
+  const afterActive = await election.findLesserAndGreaterAfterVote(group, total.negated());
+  const voted = await election.getGroupsVotedForByAccount(account.address);
+  // A group without votes is not listed; Account then reverts before using the index.
+  const index = Math.max(
+    voted.findIndex((g) => g.toLowerCase() === group.toLowerCase()),
+    0
+  );
+  return account.withdraw(
+    beneficiary,
+    group,
+    afterPending.lesser,
+    afterPending.greater,
+    afterActive.lesser,
+    afterActive.greater,
+    index
+  );
+}
+
 // ----- Epoch utils -----
 
 export async function mineToNextEpoch(web3: Web3, epochSize: number = BLOCKS_PER_EPOCH) {

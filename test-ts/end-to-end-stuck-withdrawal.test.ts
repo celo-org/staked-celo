@@ -37,7 +37,9 @@ import {
   prepareOverflow,
   randomSigner,
   resetNetwork,
+  submitAndExecuteProposal,
   upgradeToMockGroupHealthE2E,
+  withdrawWithHints,
 } from "./utils";
 import {
   activateValidators,
@@ -1021,6 +1023,138 @@ describe("e2e stuck-withdrawal regression", () => {
           [parseUnits("25"), parseUnits("20")]
         )
     ).reverted;
+  });
+
+  describe("cross-call balance reservation", () => {
+    const thirty = parseUnits("30");
+    let holderGroup: string;
+    let movedGroup: string;
+
+    // depositor holds stCELO on groups[1], whose toVote is backed by the 30
+    // CELO balance (not voted yet). secondDepositor's 30 is voted on
+    // groups[2] and moved to groups[0] by changeStrategy + rebalance, so
+    // groups[0] gets toVote 30 that no balance backs. Both withdrawals would
+    // need the same 30.
+    async function setUpCrossCall() {
+      holderGroup = groups[1].address;
+      movedGroup = groups[0].address;
+      await managerContract.connect(secondDepositor).deposit({ value: thirty });
+      await activateAndVoteTest();
+      await managerContract.connect(depositor).changeStrategy(holderGroup);
+      await managerContract.connect(depositor).deposit({ value: thirty });
+      await managerContract.connect(secondDepositor).changeStrategy(movedGroup);
+      // changeStrategy only moves the stCELO accounting; rebalance moves the votes.
+      const votedGroup = activatedGroupAddresses.find((g) => g !== holderGroup && g !== movedGroup);
+      await managerContract.rebalance(votedGroup as string, movedGroup);
+
+      expect(await hre.ethers.provider.getBalance(accountContract.address)).to.equal(thirty);
+      expect(await accountContract.scheduledVotesForGroup(holderGroup)).to.equal(thirty);
+      expect(await accountContract.scheduledVotesForGroup(movedGroup)).to.equal(thirty);
+      expect(await accountContract.votesForGroup(movedGroup)).to.equal(0);
+      expect(await accountContract.votesForGroup(holderGroup)).to.equal(0);
+    }
+
+    async function withdrawAll(holder: SignerWithAddress) {
+      return managerContract.connect(holder).withdraw(await stakedCelo.balanceOf(holder.address));
+    }
+
+    // Scheduled withdrawals that revokable votes cannot cover, so must come from balance.
+    async function balanceDependentWithdrawals() {
+      let sum = hre.ethers.BigNumber.from(0);
+      for (const g of [...activatedGroupAddresses, groups[5].address]) {
+        const toWithdraw = await accountContract.scheduledWithdrawalsForGroup(g);
+        const revokable = await accountContract.votesForGroup(g);
+        if (toWithdraw.gt(revokable)) sum = sum.add(toWithdraw.sub(revokable));
+      }
+      return sum;
+    }
+
+    // Runs Account.withdraw for every scheduled withdrawal of `holders`, as the
+    // withdraw bot would. `reserves` is false for the implementation without
+    // reservation, where the whole balance is available to every group.
+    async function executeScheduledWithdrawals(holders: SignerWithAddress[], reserves = true) {
+      for (const holder of holders) {
+        for (const g of [...activatedGroupAddresses, groups[5].address]) {
+          const amount = await accountContract.scheduledWithdrawalsForGroupAndBeneficiary(
+            g,
+            holder.address
+          );
+          if (amount.isZero()) continue;
+          let available = await hre.ethers.provider.getBalance(accountContract.address);
+          if (reserves) {
+            const reservedForOthers = (await accountContract.totalReservedBalance()).sub(
+              await accountContract.reservedBalanceForGroup(g)
+            );
+            available = available.gt(reservedForOthers)
+              ? available.sub(reservedForOthers)
+              : hre.ethers.constants.Zero;
+          }
+          const toVote = await accountContract.scheduledVotesForGroup(g);
+          const immediate = [available, toVote, amount].reduce((a, b) => (a.lt(b) ? a : b));
+          await withdrawWithHints(
+            accountContract,
+            election,
+            holder.address,
+            g,
+            amount.sub(immediate)
+          );
+        }
+      }
+    }
+
+    it("rejects the second Manager.withdraw that needs balance reserved by the first", async () => {
+      await setUpCrossCall();
+      await withdrawAll(depositor);
+
+      await expect(withdrawAll(secondDepositor)).revertedWith(
+        `WithdrawalAmountTooHigh("${movedGroup}", 0, ${thirty})`
+      );
+      expect(await balanceDependentWithdrawals()).to.equal(thirty);
+      expect(await accountContract.totalReservedBalance()).to.equal(thirty);
+
+      const before = await hre.ethers.provider.getBalance(depositor.address);
+      await executeScheduledWithdrawals([depositor, secondDepositor]);
+      expect(await hre.ethers.provider.getBalance(depositor.address)).to.equal(before.add(thirty));
+      expect(await accountContract.totalScheduledWithdrawals()).to.equal(0);
+    });
+
+    it("rejects the second Manager.withdraw in the reverse order too", async () => {
+      await setUpCrossCall();
+      await withdrawAll(secondDepositor);
+
+      await expect(withdrawAll(depositor)).revertedWith(
+        `WithdrawalAmountTooHigh("${holderGroup}", 0, ${thirty})`
+      );
+      expect(await balanceDependentWithdrawals()).to.equal(thirty);
+
+      const before = await hre.ethers.provider.getBalance(secondDepositor.address);
+      await executeScheduledWithdrawals([depositor, secondDepositor]);
+      expect(await hre.ethers.provider.getBalance(secondDepositor.address)).to.equal(
+        before.add(thirty)
+      );
+      expect(await accountContract.totalScheduledWithdrawals()).to.equal(0);
+    });
+
+    it("without the reservation both are accepted and one cannot be paid", async () => {
+      // Same flow on Account 1.2.1, to show the scenario reaches the overbooking.
+      const oldImplementation = await (
+        await hre.ethers.getContractFactory("MockAccountPreReservation")
+      ).deploy();
+      await submitAndExecuteProposal(
+        multisigOwner0.address,
+        [accountContract.address],
+        ["0"],
+        [accountContract.interface.encodeFunctionData("upgradeTo", [oldImplementation.address])]
+      );
+      await setUpCrossCall();
+      await withdrawAll(depositor);
+      await withdrawAll(secondDepositor);
+
+      expect(await balanceDependentWithdrawals()).to.equal(thirty.mul(2));
+      await expect(executeScheduledWithdrawals([depositor, secondDepositor], false)).revertedWith(
+        `InsufficientRevokableVotes("${movedGroup}", ${thirty})`
+      );
+    });
   });
 
   // Silence unused-import lint on contracts referenced only for typing.
