@@ -8,6 +8,7 @@ import { default as BigNumberJs } from "bignumber.js";
 import { expect } from "chai";
 import { parseUnits } from "ethers/lib/utils";
 import hre from "hardhat";
+import { balanceAvailableForGroup } from "../lib/account-tasks/helpers/reservedBalanceHelper";
 import { Account } from "../typechain-types/Account";
 import {
   ADDRESS_ZERO,
@@ -109,6 +110,12 @@ describe("Account - upgrade to balance reservation", () => {
 
   it("starts from the version without reservation", async () => {
     expect((await account.getVersionNumber()).map((n) => n.toNumber())).to.deep.equal([1, 2, 1, 0]);
+  });
+
+  it("gives the tasks the whole balance on the version without reservation", async () => {
+    expect(await balanceAvailableForGroup(hre, account.address, groupAddresses[0])).to.equal(
+      await hre.ethers.provider.getBalance(account.address)
+    );
   });
 
   it("reports the new version after the upgrade", async () => {

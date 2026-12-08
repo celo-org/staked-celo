@@ -17,6 +17,7 @@ import { default as BigNumberJs } from "bignumber.js";
 import { expect } from "chai";
 import { parseUnits } from "ethers/lib/utils";
 import hre from "hardhat";
+import { voteAmountForGroup } from "../lib/account-tasks/helpers/reservedBalanceHelper";
 import { Account } from "../typechain-types/Account";
 import { MockRegistry__factory } from "../typechain-types/factories/MockRegistry__factory";
 import {
@@ -355,6 +356,8 @@ describe("Account - realisable capacity & rescue", () => {
         .connect(manager)
         .scheduleWithdrawals(beneficiary.address, [balanceBacked], [hundred]);
 
+      // The tasks compute the Election hints from this amount.
+      expect(await voteAmountForGroup(hre, account, transferBacked)).to.equal(ten);
       await activateOnGroup(transferBacked, ten.toString());
 
       expect(await hre.ethers.provider.getBalance(account.address)).to.equal(hundred);
@@ -456,7 +459,6 @@ describe("Account - realisable capacity & rescue", () => {
         .connect(manager)
         .scheduleWithdrawals(nonOwner.address, [transferBacked], [hundred]);
       expect(await account.reservedBalanceForGroup(transferBacked)).to.equal(0);
-
       const votedGroups = await election.getGroupsVotedForByAccount(account.address);
       const index = votedGroups.findIndex((g) => g.toLowerCase() === transferBacked.toLowerCase());
       const { lesser, greater } = await election.findLesserAndGreaterAfterVote(

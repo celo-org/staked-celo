@@ -2,6 +2,7 @@ import { Signer } from "ethers";
 import { HardhatRuntimeEnvironment } from "hardhat/types";
 import { taskLogger } from "../../logger";
 import { getDefaultGroupsHHTask, getSpecificGroupsHHTask } from "../../task-utils";
+import { voteAmountForGroup } from "./reservedBalanceHelper";
 
 export async function activateAndVote(hre: HardhatRuntimeEnvironment, signer: Signer) {
   const accountContract = await hre.ethers.getContract("Account");
@@ -26,15 +27,20 @@ export async function activateAndVote(hre: HardhatRuntimeEnvironment, signer: Si
       group
     );
     const amountScheduled = await accountContract.scheduledVotesForGroup(group);
+    // The contract can vote less than what is scheduled, and the Election
+    // hints have to match the amount it really votes.
+    const amountToVote = await voteAmountForGroup(hre, accountContract, group);
 
     taskLogger.debug("current group:", group);
     taskLogger.debug("can activate for group:", canActivateForGroup);
     taskLogger.debug("amount scheduled for group:", amountScheduled.toString());
+    taskLogger.debug("amount to vote for group:", amountToVote.toString());
 
-    if (amountScheduled > hre.ethers.BigNumber.from(0) || canActivateForGroup) {
+    if (amountToVote.gt(0) || canActivateForGroup) {
       const { lesser, greater } = await electionWrapper.findLesserAndGreaterAfterVote(
         group,
-        amountScheduled.toString()
+        // @ts-ignore: BigNumber types library conflict.
+        amountToVote.toString()
       );
 
       taskLogger.debug("lesser:", lesser);
