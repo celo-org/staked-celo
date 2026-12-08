@@ -70,3 +70,17 @@ export async function voteAmountForGroup(
   const available = await balanceAvailableForGroup(hre, account.address, group);
   return toVote.sub(toLock.sub(min(available, toLock)));
 }
+
+/**
+ * The part of a withdrawal of `amount` from `group` that `Account.withdraw`
+ * pays from the balance. The rest is revoked from Election.
+ */
+export async function immediateWithdrawalAmount(
+  hre: HardhatRuntimeEnvironment,
+  account: Contract,
+  group: string,
+  amount: BigNumber
+): Promise<BigNumber> {
+  const available = await balanceAvailableForGroup(hre, account.address, group);
+  return min(min(available, await nettedScheduledVotes(account, group)), amount);
+}
