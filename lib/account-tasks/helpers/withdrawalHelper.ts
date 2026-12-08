@@ -3,6 +3,7 @@ import { BigNumber, Contract, Signer } from "ethers";
 import { HardhatRuntimeEnvironment } from "hardhat/types";
 import { taskLogger } from "../../logger";
 import { getDefaultGroupsHHTask, getSpecificGroupsHHTask } from "../../task-utils";
+import { immediateWithdrawalAmount as getImmediateWithdrawalAmount } from "./reservedBalanceHelper";
 
 const ADDRESS_ZERO = "0x0000000000000000000000000000000000000000";
 
@@ -43,8 +44,11 @@ export async function withdraw(
       let greaterAfterActiveRevoke: string = ADDRESS_ZERO;
 
       // substract the immediateWithdrawalAmount from scheduledWithdrawalAmount to get the revokable amount
-      const immediateWithdrawalAmount: BigNumber = await accountContract.scheduledVotesForGroup(
-        group
+      const immediateWithdrawalAmount: BigNumber = await getImmediateWithdrawalAmount(
+        hre,
+        accountContract,
+        group,
+        scheduledWithdrawalAmount
       );
 
       taskLogger.debug("DEBUG: ImmediateWithdrawalAmount:", immediateWithdrawalAmount.toString());

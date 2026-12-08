@@ -66,6 +66,20 @@ contract Account is UUPSOwnableUpgradeable, UsingRegistryUpgradeable, Managed, I
     uint256 public totalScheduledWithdrawals;
 
     /**
+     * @notice Total unlocked CELO balance reserved for scheduled withdrawals
+     * across all groups. Sum of `reservedForGroup`.
+     */
+    uint256 private totalReserved;
+
+    /**
+     * @notice Keyed by validator group address, the unlocked CELO balance
+     * reserved for the withdrawals scheduled from that group. The balance is
+     * shared by all groups, so without a persistent reservation two groups
+     * could both count the same CELO towards their withdrawals.
+     */
+    mapping(address => uint256) private reservedForGroup;
+
+    /**
      * @notice Emitted when CELO is scheduled for voting for a given group.
      * @param group The validator group the CELO is intended to vote for.
      * @param amount The amount of CELO scheduled.
@@ -336,18 +350,10 @@ contract Account is UUPSOwnableUpgradeable, UsingRegistryUpgradeable, Managed, I
             revert GroupsAndVotesArrayLengthsMismatch();
         }
 
-        // Thread one balance budget across groups: balance is shared, so
-        // validating each group independently would double-count the same CELO.
-        uint256 balanceBudget = address(this).balance;
         uint256 totalWithdrawalsDelta;
 
         for (uint256 i = 0; i < withdrawals.length; i++) {
-            balanceBudget = _addBeneficiaryWithdrawal(
-                beneficiary,
-                groups[i],
-                withdrawals[i],
-                balanceBudget
-            );
+            _addBeneficiaryWithdrawal(beneficiary, groups[i], withdrawals[i]);
             totalWithdrawalsDelta += withdrawals[i];
         }
 
@@ -398,16 +404,17 @@ contract Account is UUPSOwnableUpgradeable, UsingRegistryUpgradeable, Managed, I
         totalScheduledWithdrawals -= withdrawalAmount;
 
         // It might happen that toVotes are from transfers
-        // and the contract doesn't have enough CELO.
+        // and the contract doesn't have enough CELO. Balance reserved for
+        // withdrawals from other groups is not available here either.
         (uint256 celoToVoteForGroup, ) = getAndUpdateToVoteAndToRevoke(group, 0, 0);
-        uint256 immediateWithdrawalAmount = Math.min(address(this).balance, celoToVoteForGroup);
+        uint256 immediateWithdrawalAmount = Math.min(
+            Math.min(_balanceAvailableForGroup(group), celoToVoteForGroup),
+            withdrawalAmount
+        );
+
+        scheduledVotes[group].toVote -= immediateWithdrawalAmount;
 
         if (immediateWithdrawalAmount > 0) {
-            if (immediateWithdrawalAmount > withdrawalAmount) {
-                immediateWithdrawalAmount = withdrawalAmount;
-            }
-            scheduledVotes[group].toVote -= immediateWithdrawalAmount;
-
             // The benefit of using getGoldToken().transfer() rather than transferring
             // using a message value is that the recepient's callback is not called, thus
             // removing concern that a malicious beneficiary would control code at this point.
@@ -415,6 +422,9 @@ contract Account is UUPSOwnableUpgradeable, UsingRegistryUpgradeable, Managed, I
             if (!success) {
                 revert CeloTransferFailed(beneficiary, immediateWithdrawalAmount);
             }
+            // The paid CELO left the balance, the rest stays reserved for
+            // the withdrawals still scheduled from the group.
+            _releaseReservedBalance(group);
             // If we've withdrawn the entire amount, return.
             if (immediateWithdrawalAmount == withdrawalAmount) {
                 return immediateWithdrawalAmount;
@@ -489,8 +499,9 @@ contract Account is UUPSOwnableUpgradeable, UsingRegistryUpgradeable, Managed, I
             ? 0
             : celoToVoteForGroup - accountLockedNonvotingCelo;
 
-        // There might not be enough of balance to lock because of unbalanced groups
-        uint256 availableToLock = Math.min(address(this).balance, toLock);
+        // There might not be enough of balance to lock because of unbalanced groups.
+        // Balance reserved for withdrawals from other groups must stay unlocked.
+        uint256 availableToLock = Math.min(_balanceAvailableForGroup(group), toLock);
 
         // Lock up the unlockedCeloForGroup in LockedGold, which increments the
         // non-voting LockedGold balance for this contract.
@@ -500,8 +511,16 @@ contract Account is UUPSOwnableUpgradeable, UsingRegistryUpgradeable, Managed, I
 
         uint256 finalVoteAmount = celoToVoteForGroup - (toLock - availableToLock);
 
+        // Nothing can be voted now. Return instead of failing in Election so
+        // that the activation above is kept.
+        if (finalVoteAmount == 0) {
+            return;
+        }
+
         // Update the CELO amount for group.
         scheduledVotes[group].toVote -= finalVoteAmount;
+        // Withdrawals from this group can now revoke the votes cast here instead.
+        _releaseReservedBalance(group);
 
         if (!election.vote(group, finalVoteAmount, voteLesser, voteGreater)) {
             revert VoteFailed(group, celoToVoteForGroup);
@@ -628,21 +647,35 @@ contract Account is UUPSOwnableUpgradeable, UsingRegistryUpgradeable, Managed, I
         // would destroy the beneficiary's claim.
         scheduledVotes[fromGroup].toWithdrawFor[beneficiary] = 0;
         scheduledVotes[fromGroup].toWithdraw -= original;
+        _releaseReservedBalance(fromGroup);
 
-        uint256 balanceBudget = address(this).balance;
         uint256 sum;
         for (uint256 i = 0; i < toGroups.length; i++) {
-            balanceBudget = _addBeneficiaryWithdrawal(
-                beneficiary,
-                toGroups[i],
-                amounts[i],
-                balanceBudget
-            );
+            _addBeneficiaryWithdrawal(beneficiary, toGroups[i], amounts[i]);
             sum += amounts[i];
         }
         if (sum != original) {
             revert TransferAmountMisalignment(original, sum);
         }
+    }
+
+    /**
+     * @notice Returns the total unlocked CELO balance reserved for scheduled
+     * withdrawals across all groups.
+     * @return The total reserved balance.
+     */
+    function totalReservedBalance() external view returns (uint256) {
+        return totalReserved;
+    }
+
+    /**
+     * @notice Returns the unlocked CELO balance reserved for the withdrawals
+     * scheduled from `group`.
+     * @param group The address of the validator group.
+     * @return The balance reserved for `group`.
+     */
+    function reservedBalanceForGroup(address group) external view returns (uint256) {
+        return reservedForGroup[group];
     }
 
     /**
@@ -770,7 +803,7 @@ contract Account is UUPSOwnableUpgradeable, UsingRegistryUpgradeable, Managed, I
             uint256
         )
     {
-        return (1, 2, 1, 0);
+        return (1, 2, 2, 0);
     }
 
     /**
@@ -850,6 +883,7 @@ contract Account is UUPSOwnableUpgradeable, UsingRegistryUpgradeable, Managed, I
      * unlike `getCeloForGroup` which counts `toVote` the Election cap may block.
      * @dev Two buckets: revokable Election votes, and the `toVote` slice backed
      * by current balance (withdraw pays that directly, no Election vote needed).
+     * Balance reserved for withdrawals from other groups does not count.
      * Subtract queued `toRevoke` from the revoke bucket, and existing
      * `toWithdraw` once from the total - withdraw is immediate-first, so a
      * pending withdrawal costs one unit of total capacity, not one per bucket.
@@ -860,10 +894,7 @@ contract Account is UUPSOwnableUpgradeable, UsingRegistryUpgradeable, Managed, I
         uint256 revokable = getElection().getTotalVotesForGroupByAccount(group, address(this));
         uint256 toRevoke = scheduledVotes[group].toRevoke;
         uint256 revokableAvail = revokable > toRevoke ? revokable - toRevoke : 0;
-        uint256 toVote = scheduledVotes[group].toVote;
-        uint256 balance = address(this).balance;
-        uint256 immediateBucket = balance < toVote ? balance : toVote;
-        uint256 capacity = revokableAvail + immediateBucket;
+        uint256 capacity = revokableAvail + _immediateBucket(group);
         uint256 toWithdraw = scheduledVotes[group].toWithdraw;
         return capacity > toWithdraw ? capacity - toWithdraw : 0;
     }
@@ -1028,6 +1059,8 @@ contract Account is UUPSOwnableUpgradeable, UsingRegistryUpgradeable, Managed, I
             scheduledVotes[group].toRevoke = toRevoke = toRevoke - toVote;
             scheduledVotes[group].toVote = toVote = 0;
         }
+        // Netting may have shrunk toVote below what the group has reserved.
+        _releaseReservedBalance(group);
 
         if (addToVote > 0) {
             emit VotesScheduled(group, addToVote);
@@ -1039,44 +1072,82 @@ contract Account is UUPSOwnableUpgradeable, UsingRegistryUpgradeable, Managed, I
     }
 
     /**
-     * @notice Books a per-group withdrawal for `rescueScheduledWithdrawal`,
-     * reverting unless the group can realisably fulfill it. Returns the
-     * balance budget left after this pin's immediate draw.
+     * @notice Books a per-group withdrawal for `scheduleWithdrawals` and
+     * `rescueScheduledWithdrawal`, reverting unless the group can realisably
+     * fulfill it, and reserves the balance the group's withdrawals may draw.
      */
     function _addBeneficiaryWithdrawal(
         address beneficiary,
         address toGroup,
-        uint256 amount,
-        uint256 balanceBudget
-    ) private returns (uint256 newBalanceBudget) {
-        // Capacity = immediate bucket + revoke bucket, minus what existing
-        // pins on this group already claim (subtracted once - see
-        // getRealisableCeloForGroup). Charge the budget by this pin's immediate
-        // draw so a later group can't reuse the same balance.
-        uint256 immediate;
-        {
-            uint256 revokable = getElection().getTotalVotesForGroupByAccount(
-                toGroup,
-                address(this)
-            );
-            uint256 toRevoke = scheduledVotes[toGroup].toRevoke;
-            uint256 revokableAvail = revokable > toRevoke ? revokable - toRevoke : 0;
-            uint256 toVote = scheduledVotes[toGroup].toVote;
-            uint256 immediateBucket = balanceBudget < toVote ? balanceBudget : toVote;
-            uint256 capacity = revokableAvail + immediateBucket;
-            uint256 existingToWithdraw = scheduledVotes[toGroup].toWithdraw;
-            uint256 capacityForNew = capacity > existingToWithdraw
-                ? capacity - existingToWithdraw
-                : 0;
-            if (amount > capacityForNew) {
-                revert WithdrawalAmountTooHigh(toGroup, capacityForNew, amount);
-            }
-            immediate = amount < immediateBucket ? amount : immediateBucket;
+        uint256 amount
+    ) private {
+        uint256 realisable = getRealisableCeloForGroup(toGroup);
+        if (amount > realisable) {
+            revert WithdrawalAmountTooHigh(toGroup, realisable, amount);
         }
-        scheduledVotes[toGroup].toWithdraw += amount;
+        // Balance the group's withdrawals need beyond the new one: whatever
+        // its votes cannot cover. Withdrawals scheduled before reservations
+        // existed are included, they draw from the same reservation.
+        uint256 uncoveredByVotes = scheduledVotes[toGroup].toWithdraw + amount;
+        scheduledVotes[toGroup].toWithdraw = uncoveredByVotes;
         scheduledVotes[toGroup].toWithdrawFor[beneficiary] += amount;
+        uint256 revokable = getElection().getTotalVotesForGroupByAccount(toGroup, address(this));
+        uint256 toRevoke = scheduledVotes[toGroup].toRevoke;
+        uint256 revokableAvail = revokable > toRevoke ? revokable - toRevoke : 0;
+        uncoveredByVotes = uncoveredByVotes > revokableAvail
+            ? uncoveredByVotes - revokableAvail
+            : 0;
+        // Withdraw is immediate-first, so this withdrawal can draw up to the
+        // whole immediate bucket. Reserving it keeps a later call for another
+        // group from counting the same balance again.
+        _setReservedBalance(
+            toGroup,
+            Math.max(
+                Math.min(reservedForGroup[toGroup] + amount, _immediateBucket(toGroup)),
+                uncoveredByVotes
+            )
+        );
         emit CeloWithdrawalScheduled(beneficiary, toGroup, amount);
-        return balanceBudget - immediate;
+    }
+
+    /**
+     * @notice Caps the reservation of `group` by what the withdrawals left on
+     * the group can still draw from balance.
+     */
+    function _releaseReservedBalance(address group) private {
+        _setReservedBalance(
+            group,
+            Math.min(
+                reservedForGroup[group],
+                Math.min(scheduledVotes[group].toWithdraw, _immediateBucket(group))
+            )
+        );
+    }
+
+    function _setReservedBalance(address group, uint256 reserved) private {
+        if (reserved == reservedForGroup[group]) {
+            return;
+        }
+        totalReserved = totalReserved - reservedForGroup[group] + reserved;
+        reservedForGroup[group] = reserved;
+    }
+
+    /**
+     * @notice Unlocked balance that `group` may use: the whole balance minus
+     * what is reserved for withdrawals from other groups.
+     */
+    function _balanceAvailableForGroup(address group) private view returns (uint256) {
+        uint256 reservedForOthers = totalReserved - reservedForGroup[group];
+        uint256 balance = address(this).balance;
+        return balance > reservedForOthers ? balance - reservedForOthers : 0;
+    }
+
+    /**
+     * @notice The `toVote` slice of `group` that withdrawals can be paid from
+     * directly, i.e. the part backed by balance available to the group.
+     */
+    function _immediateBucket(address group) private view returns (uint256) {
+        return Math.min(_balanceAvailableForGroup(group), scheduledVotes[group].toVote);
     }
 
     /**
@@ -1084,7 +1155,7 @@ contract Account is UUPSOwnableUpgradeable, UsingRegistryUpgradeable, Managed, I
      * beneficiary now - the gate that keeps `rescueScheduledWithdrawal`
      * permissionless without letting anyone reroute a payable withdrawal.
      * @dev Capacity is what `Account.withdraw(beneficiary, group)` could deliver
-     * for THIS claim: `min(balance, toVote) + revokable`. It deliberately
+     * for THIS claim: `min(available balance, toVote) + revokable`. It deliberately
      * ignores `toRevoke` and other beneficiaries' `toWithdraw` - withdraw isn't
      * gated by those, so counting them could mark a payable group as deficient.
      */
@@ -1094,10 +1165,7 @@ contract Account is UUPSOwnableUpgradeable, UsingRegistryUpgradeable, Managed, I
         uint256 userClaim
     ) private view {
         uint256 revokable = getElection().getTotalVotesForGroupByAccount(group, address(this));
-        uint256 toVote = scheduledVotes[group].toVote;
-        uint256 balance = address(this).balance;
-        uint256 immediate = toVote < balance ? toVote : balance;
-        uint256 capacity = immediate + revokable;
+        uint256 capacity = _immediateBucket(group) + revokable;
         if (capacity >= userClaim) {
             revert GroupNotInDeficit(beneficiary, group, capacity, userClaim);
         }
