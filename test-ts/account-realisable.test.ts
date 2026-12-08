@@ -114,6 +114,10 @@ describe("Account - realisable capacity & rescue", () => {
     await activateOnGroup(group, "0");
   }
 
+  it("reports the new version", async () => {
+    expect((await account.getVersionNumber()).map((n) => n.toNumber())).to.deep.equal([1, 2, 2, 0]);
+  });
+
   describe("#getRealisableCeloForGroup() - root cause", () => {
     it("includes scheduledToVote when Election cap has headroom (matches getCeloForGroup)", async () => {
       await account
@@ -436,6 +440,77 @@ describe("Account - realisable capacity & rescue", () => {
       // The withdrawal is now covered by the votes just cast.
       expect(await account.getRealisableCeloForGroup(balanceBacked)).to.equal(0);
       expect(await account.votesForGroup(balanceBacked)).to.equal(hundred);
+    });
+
+    it("pays from votes, not from balance reserved for another group", async () => {
+      const fifty = parseUnits("50");
+      // Votes everything scheduled so far: transferBacked gets 200 active votes, balance is 0.
+      await activateGroupWithAmount(transferBacked, "100");
+      await account.connect(manager).scheduleVotes([transferBacked], [fifty], { value: fifty });
+      // balanceBacked has no votes, so its withdrawal can only be paid from the balance.
+      await account
+        .connect(manager)
+        .scheduleWithdrawals(beneficiary.address, [balanceBacked], [fifty]);
+      await account
+        .connect(manager)
+        .scheduleWithdrawals(nonOwner.address, [transferBacked], [hundred]);
+      expect(await account.reservedBalanceForGroup(transferBacked)).to.equal(0);
+
+      const votedGroups = await election.getGroupsVotedForByAccount(account.address);
+      const index = votedGroups.findIndex((g) => g.toLowerCase() === transferBacked.toLowerCase());
+      const { lesser, greater } = await election.findLesserAndGreaterAfterVote(
+        transferBacked,
+        new BigNumberJs(parseUnits("-100").toString())
+      );
+      await account.withdraw(
+        nonOwner.address,
+        transferBacked,
+        ADDRESS_ZERO,
+        ADDRESS_ZERO,
+        lesser,
+        greater,
+        index
+      );
+
+      expect(await hre.ethers.provider.getBalance(account.address)).to.equal(fifty);
+      expect(await account.getNumberPendingWithdrawals(nonOwner.address)).to.equal(1);
+      expect(await account.votesForGroup(transferBacked)).to.equal(hundred);
+
+      const before = await hre.ethers.provider.getBalance(beneficiary.address);
+      await withdrawImmediately(balanceBacked);
+      expect(await hre.ethers.provider.getBalance(beneficiary.address)).to.equal(before.add(fifty));
+    });
+
+    it("moves the reservation when a withdrawal is rescued to another group", async () => {
+      const fifty = parseUnits("50");
+      const setBalance = (celo: string) =>
+        hre.network.provider.send("hardhat_setBalance", [
+          account.address,
+          parseUnits(celo).toHexString().replace(/^0x0+/, "0x"),
+        ]);
+      await activateGroupWithAmount(transferBacked, "100");
+      await account.connect(manager).scheduleVotes([transferBacked], [fifty], { value: fifty });
+      await setBalance("150");
+      await account
+        .connect(manager)
+        .scheduleWithdrawals(beneficiary.address, [balanceBacked], [hundred]);
+      expect(await account.reservedBalanceForGroup(balanceBacked)).to.equal(hundred);
+
+      // Take balance away so that balanceBacked cannot pay the withdrawal any more.
+      await setBalance("50");
+      await account
+        .connect(nonOwner)
+        .rescueScheduledWithdrawal(beneficiary.address, balanceBacked, [transferBacked], [hundred]);
+
+      expect(await account.reservedBalanceForGroup(balanceBacked)).to.equal(0);
+      expect(await account.reservedBalanceForGroup(transferBacked)).to.equal(fifty);
+      expect(await account.totalReservedBalance()).to.equal(fifty);
+      expect(
+        await account.scheduledWithdrawalsForGroupAndBeneficiary(
+          transferBacked,
+          beneficiary.address
+        )
+      ).to.equal(hundred);
     });
   });
 
