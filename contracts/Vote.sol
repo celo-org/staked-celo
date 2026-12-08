@@ -126,6 +126,12 @@ contract Vote is Errors, UUPSOwnableUpgradeable, UsingRegistryUpgradeable, Manag
     error ProposalNotExpired();
 
     /**
+     * @notice Used when attempting to vote on a proposal that is still in the queue.
+     * @param proposalId The proposal id.
+     */
+    error ProposalStillQueued(uint256 proposalId);
+
+    /**
      * @notice Empty constructor for proxy implementation, `initializer` modifer ensures the
      * implementation gets initialized.
      */
@@ -195,10 +201,7 @@ contract Vote is Errors, UUPSOwnableUpgradeable, UsingRegistryUpgradeable, Manag
             deleteExpiredProposalTimestamp(proposalId);
         }
 
-        voterStruct.votedProposalIds[index] = voterStruct.votedProposalIds[
-            voterStruct.votedProposalIds.length - 1
-        ];
-        voterStruct.votedProposalIds.pop();
+        removeVotedProposalId(voterStruct, index);
     }
 
     /**
@@ -218,7 +221,7 @@ contract Vote is Errors, UUPSOwnableUpgradeable, UsingRegistryUpgradeable, Manag
             uint256
         )
     {
-        return (1, 1, 3, 0);
+        return (1, 1, 3, 1);
     }
 
     /**
@@ -290,7 +293,7 @@ contract Vote is Errors, UUPSOwnableUpgradeable, UsingRegistryUpgradeable, Manag
         emit ProposalVoted(accountVoter, proposalId, yesVotes, noVotes, abstainVotes);
 
         if (proposalTimestamps[proposalId] == 0) {
-            proposalTimestamps[proposalId] = getProposalTimestamp(proposalId);
+            cacheProposalTimestamp(proposalId);
         }
 
         return (
@@ -349,10 +352,7 @@ contract Vote is Errors, UUPSOwnableUpgradeable, UsingRegistryUpgradeable, Manag
             uint256 proposalTimestamp = proposalTimestamps[proposalId];
 
             if (proposalTimestamp == 0) {
-                voter.votedProposalIds[i] = voter.votedProposalIds[
-                    voter.votedProposalIds.length - 1
-                ];
-                voter.votedProposalIds.pop();
+                removeVotedProposalId(voter, i);
                 continue;
             }
 
@@ -365,10 +365,7 @@ contract Vote is Errors, UUPSOwnableUpgradeable, UsingRegistryUpgradeable, Manag
                     voterRecord.yesVotes + voterRecord.noVotes + voterRecord.abstainVotes
                 );
             } else {
-                voter.votedProposalIds[i] = voter.votedProposalIds[
-                    voter.votedProposalIds.length - 1
-                ];
-                voter.votedProposalIds.pop();
+                removeVotedProposalId(voter, i);
                 delete proposalTimestamps[proposalId];
             }
         }
@@ -498,6 +495,37 @@ contract Vote is Errors, UUPSOwnableUpgradeable, UsingRegistryUpgradeable, Manag
         }
 
         return (stCeloAmount * celoBalance) / stCeloSupply;
+    }
+
+    /**
+     * @notice Stores the referendum start time of a proposal.
+     * @dev A queued proposal gets its referendum start time when dequeued. If this
+     * vote dequeues it, do it now so that the start time is stored, not the
+     * submission time. A proposal that stays queued has no start time yet.
+     * @param proposalId The proposal id.
+     */
+    function cacheProposalTimestamp(uint256 proposalId) private {
+        IGovernance governance = getGovernance();
+        governance.dequeueProposalsIfReady();
+        if (governance.isQueued(proposalId)) {
+            revert ProposalStillQueued(proposalId);
+        }
+        proposalTimestamps[proposalId] = getProposalTimestamp(proposalId);
+    }
+
+    /**
+     * @notice Removes a proposal id from the voter's history.
+     * @dev Clears the record's proposalId so that a later vote on the proposal is added
+     * to the history again. The vote amounts stay: voteProposal subtracts them from
+     * the proposal's vote record on the next vote.
+     * @param voter The voter.
+     * @param index Index of the proposal id in the voter's history.
+     */
+    function removeVotedProposalId(Voter storage voter, uint256 index) private {
+        uint256 proposalId = voter.votedProposalIds[index];
+        voter.proposalVotes[proposalId].proposalId = 0;
+        voter.votedProposalIds[index] = voter.votedProposalIds[voter.votedProposalIds.length - 1];
+        voter.votedProposalIds.pop();
     }
 
     /**

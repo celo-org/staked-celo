@@ -12,6 +12,7 @@ import { Account } from "../typechain-types/Account";
 import { DefaultStrategy } from "../typechain-types/DefaultStrategy";
 import { Manager } from "../typechain-types/Manager";
 import { MockGroupHealth } from "../typechain-types/MockGroupHealth";
+import { StakedCelo } from "../typechain-types/StakedCelo";
 import { Vote } from "../typechain-types/Vote";
 import {
   ADDRESS_ZERO,
@@ -121,6 +122,25 @@ describe("Vote", async function (this: any) {
     expect(BigNumber.from(yesVotesProposal1)).to.eq(yesVotes);
     expect(BigNumber.from(noVotesProposal1)).to.eq(noVotes);
     expect(BigNumber.from(abstainVotesProposal1)).to.eq(abstainVotes);
+  }
+
+  // Mines a block at an absolute timestamp; later blocks continue from it.
+  async function mineAt(timestamp: number) {
+    const latest = await hre.ethers.provider.getBlock("latest");
+    expect(latest.timestamp, "cannot mine in the past").to.be.lt(timestamp);
+    await hre.ethers.provider.send("evm_mine", [timestamp]);
+  }
+
+  // Submits proposal 1 and leaves it queued for a dequeue period with the dequeue window
+  // open, so the next Governance call dequeues it. Returns the submission time.
+  async function proposeAndWaitInQueue() {
+    const dequeueFrequency = (await governanceWrapper.dequeueFrequency()).toNumber();
+    await timeTravel(dequeueFrequency + 1);
+    await proposeNewProposal(false);
+    const submission = (await voteContract.getProposalTimestamp(1)).toNumber();
+    await timeTravel(dequeueFrequency);
+    expect(await governanceWrapper.isQueued(1)).to.be.true;
+    return submission;
   }
 
   before(async () => {
@@ -399,6 +419,343 @@ describe("Vote", async function (this: any) {
           BigNumber.from(abstainVotes[1]).add(BigNumber.from(abstainVotesDepositor1[1]))
         );
       });
+    });
+  });
+
+  describe("#voteProposal() proposal timestamp", () => {
+    const amountOfCeloToDeposit = hre.web3.utils.toWei("10");
+    const yesVotes = hre.web3.utils.toWei("1");
+
+    beforeEach(async () => {
+      await depositAndActivate(depositor0, amountOfCeloToDeposit);
+    });
+
+    it("should cache the dequeue time when the first vote dequeues the proposal", async () => {
+      const dequeueFrequency = await governanceWrapper.dequeueFrequency();
+      await timeTravel(dequeueFrequency.toNumber() + 1);
+      await proposeNewProposal(false);
+      const submissionTimestamp = await voteContract.getProposalTimestamp(1);
+      await timeTravel(dequeueFrequency.toNumber());
+
+      await managerContract.connect(depositor0).voteProposal(1, 0, yesVotes, 0, 0);
+
+      const governanceTimestamp = await voteContract.getProposalTimestamp(1);
+      expect(governanceTimestamp).to.be.gt(submissionTimestamp);
+      expect(await voteContract.proposalTimestamps(1)).to.eq(governanceTimestamp);
+    });
+
+    it("should vote on a proposal in referendum when the dequeue window is closed", async () => {
+      await proposeNewProposal();
+
+      await managerContract.connect(depositor0).voteProposal(1, 0, yesVotes, 0, 0);
+
+      await checkGovernanceTotalVotes(1, yesVotes, 0, 0);
+      expect(await voteContract.proposalTimestamps(1)).to.eq(
+        await voteContract.getProposalTimestamp(1)
+      );
+    });
+
+    it("should revert and cache nothing when the proposal is still queued", async () => {
+      await proposeNewProposal();
+      await proposeNewProposal(false);
+
+      await expect(
+        managerContract.connect(depositor0).voteProposal(2, 0, yesVotes, 0, 0)
+      ).revertedWith("ProposalStillQueued(2)");
+      expect(await voteContract.proposalTimestamps(2)).to.eq(0);
+    });
+  });
+
+  describe("#voteProposal() after the voter history dropped the proposal", () => {
+    const amountOfCeloToDeposit = hre.web3.utils.toWei("10");
+    const yesVotes = hre.web3.utils.toWei("7");
+    const yesRevotes = hre.web3.utils.toWei("5");
+    let managerSigner: SignerWithAddress;
+
+    beforeEach(async () => {
+      await depositAndActivate(depositor0, amountOfCeloToDeposit);
+      await proposeNewProposal();
+      await managerContract.connect(depositor0).voteProposal(1, 0, yesVotes, 0, 0);
+      const referendumDuration = await voteContract.getReferendumDuration();
+      await timeTravel(referendumDuration.toNumber() + 1);
+      await managerContract.updateHistoryAndReturnLockedStCeloInVoting(depositor0.address);
+      managerSigner = await getImpersonatedSigner(managerContract.address, parseUnits("100"));
+    });
+
+    it("should no longer list the expired proposal", async () => {
+      expect(await voteContract.getVotedStillRelevantProposals(depositor0.address)).to.be.empty;
+    });
+
+    it("should track a new vote on the same proposal again", async () => {
+      // Governance rejects this vote, so it can only be sent to Vote directly.
+      await voteContract
+        .connect(managerSigner)
+        .voteProposal(depositor0.address, 1, yesRevotes, 0, 0);
+
+      expect(await voteContract.getVotedStillRelevantProposals(depositor0.address)).to.deep.eq([
+        BigNumber.from(1),
+      ]);
+      const voteRecord = await voteContract.getVoteRecord(1);
+      expect(voteRecord.yesVotes).to.eq(yesRevotes);
+    });
+
+    it("should track and lock a vote on a new proposal", async () => {
+      await proposeNewProposal();
+      await managerContract.connect(depositor0).voteProposal(2, 1, yesVotes, 0, 0);
+
+      expect(await voteContract.getVotedStillRelevantProposals(depositor0.address)).to.deep.eq([
+        BigNumber.from(2),
+      ]);
+      expect(await voteContract.getLockedStCeloInVoting(depositor0.address)).to.eq(yesVotes);
+    });
+  });
+
+  describe("#deleteExpiredVoterProposalId() record reset", () => {
+    const amountOfCeloToDeposit = hre.web3.utils.toWei("10");
+    const yesVotes = hre.web3.utils.toWei("7");
+    const yesRevotes = hre.web3.utils.toWei("5");
+    let referendumEnd: number;
+
+    beforeEach(async () => {
+      await depositAndActivate(depositor0, amountOfCeloToDeposit);
+      await proposeNewProposal();
+      await managerContract.connect(depositor0).voteProposal(1, 0, yesVotes, 0, 0);
+      const referendumDuration = await voteContract.getReferendumDuration();
+      referendumEnd = (await voteContract.proposalTimestamps(1)).add(referendumDuration).toNumber();
+    });
+
+    it("should revert with ProposalNotExpired while the referendum runs", async () => {
+      await expect(
+        voteContract.connect(nonOwner).deleteExpiredVoterProposalId(depositor0.address, 1, 0)
+      ).revertedWith("ProposalNotExpired()");
+    });
+
+    it("should revert with IncorrectIndex when the id does not match the index", async () => {
+      await expect(
+        voteContract.connect(nonOwner).deleteExpiredVoterProposalId(depositor0.address, 2, 0)
+      ).revertedWith("IncorrectIndex()");
+    });
+
+    it("should track a vote on the proposal again after removing the expired id", async () => {
+      await mineAt(referendumEnd + 1);
+      await voteContract.connect(nonOwner).deleteExpiredVoterProposalId(depositor0.address, 1, 0);
+      expect(await voteContract.getVotedStillRelevantProposals(depositor0.address)).to.be.empty;
+
+      // Governance rejects this vote, so it can only be sent to Vote directly.
+      const managerSigner = await getImpersonatedSigner(managerContract.address, parseUnits("1"));
+      await voteContract
+        .connect(managerSigner)
+        .voteProposal(depositor0.address, 1, yesRevotes, 0, 0);
+
+      expect(await voteContract.getVotedStillRelevantProposals(depositor0.address)).to.deep.eq([
+        BigNumber.from(1),
+      ]);
+    });
+  });
+
+  describe("when the first vote dequeues the proposal after a long queue wait", () => {
+    const amountOfCeloToDeposit = hre.web3.utils.toWei("10");
+    const yesVotes = hre.web3.utils.toWei("10");
+    let stakedCelo: StakedCelo;
+    let referendumDuration: number;
+    let submission: number;
+    let dequeue: number;
+
+    beforeEach(async () => {
+      stakedCelo = await hre.ethers.getContract("StakedCelo");
+      referendumDuration = (await voteContract.getReferendumDuration()).toNumber();
+      await depositAndActivate(depositor0, amountOfCeloToDeposit);
+      await depositAndActivate(depositor1, amountOfCeloToDeposit);
+      submission = await proposeAndWaitInQueue();
+      await managerContract.connect(depositor0).voteProposal(1, 0, yesVotes, 0, 0);
+      dequeue = (await voteContract.getProposalTimestamp(1)).toNumber();
+      expect(dequeue).to.be.gt(submission);
+    });
+
+    it("should cache the dequeue time", async () => {
+      expect(await voteContract.proposalTimestamps(1)).to.eq(dequeue);
+    });
+
+    it("should not let a third party delete the timestamp before the referendum ends", async () => {
+      await mineAt(submission + referendumDuration + 1);
+      expect(await governanceWrapper.getProposalStage(1)).to.eq("Referendum");
+
+      await expect(voteContract.connect(nonOwner).deleteExpiredProposalTimestamp(1)).revertedWith(
+        "ProposalNotExpired()"
+      );
+    });
+
+    it("should let a third party delete the timestamp after the referendum ends", async () => {
+      await mineAt(dequeue + referendumDuration + 1);
+
+      await voteContract.connect(nonOwner).deleteExpiredProposalTimestamp(1);
+
+      expect(await voteContract.proposalTimestamps(1)).to.eq(0);
+    });
+
+    // Ganache runs eth_call at the latest block's timestamp, so mining a block at an exact
+    // time and using callStatic checks each second of the boundary deterministically.
+    it("should keep the vote locked while Governance still accepts votes", async () => {
+      const referendumEnd = dequeue + referendumDuration;
+
+      await mineAt(referendumEnd - 1);
+      await expect(stakedCelo.callStatic.unlockVoteBalance(depositor0.address)).revertedWith(
+        `NothingToUnlock("${depositor0.address}")`
+      );
+      await managerContract.connect(depositor1).callStatic.voteProposal(1, 0, yesVotes, 0, 0);
+
+      // Vote keeps the lock while block.timestamp <= end, Governance votes while < end;
+      // Account turns the refused vote into VotingNotSuccessful.
+      await mineAt(referendumEnd);
+      await expect(stakedCelo.callStatic.unlockVoteBalance(depositor0.address)).revertedWith(
+        `NothingToUnlock("${depositor0.address}")`
+      );
+      await expect(
+        managerContract.connect(depositor1).callStatic.voteProposal(1, 0, yesVotes, 0, 0)
+      ).revertedWith("VotingNotSuccessful(1)");
+    });
+
+    it("should unlock after the referendum ends when Governance no longer accepts votes", async () => {
+      await mineAt(dequeue + referendumDuration + 1);
+
+      await stakedCelo.unlockVoteBalance(depositor0.address);
+
+      expect(await stakedCelo.lockedVoteBalanceOf(depositor0.address)).to.eq(0);
+      expect(await stakedCelo.balanceOf(depositor0.address)).to.eq(amountOfCeloToDeposit);
+      await expect(
+        managerContract.connect(depositor1).voteProposal(1, 0, yesVotes, 0, 0)
+      ).revertedWith("VotingNotSuccessful(1)");
+    });
+  });
+
+  describe("#revokeVotes() as the first interaction with a queued proposal", () => {
+    beforeEach(async () => {
+      await depositAndActivate(depositor0, hre.web3.utils.toWei("10"));
+    });
+
+    it("should cache the dequeue time", async () => {
+      const submission = await proposeAndWaitInQueue();
+
+      const receipt = await (await managerContract.connect(depositor0).revokeVotes(1, 0)).wait();
+
+      const dequeueTime = (await hre.ethers.provider.getBlock(receipt.blockNumber)).timestamp;
+      expect(dequeueTime).to.be.gt(submission);
+      expect(await voteContract.getProposalTimestamp(1)).to.eq(dequeueTime);
+      expect(await voteContract.proposalTimestamps(1)).to.eq(dequeueTime);
+    });
+  });
+
+  describe("when voted on two live proposals", () => {
+    const amountOfCeloToDeposit = hre.web3.utils.toWei("10");
+    const proposal1Votes = hre.web3.utils.toWei("7");
+    const proposal2Votes = hre.web3.utils.toWei("4");
+    let stakedCelo: StakedCelo;
+
+    beforeEach(async () => {
+      stakedCelo = await hre.ethers.getContract("StakedCelo");
+      await depositAndActivate(depositor0, amountOfCeloToDeposit);
+      await proposeNewProposal();
+      await proposeNewProposal();
+      await managerContract.connect(depositor0).voteProposal(1, 0, proposal1Votes, 0, 0);
+      await managerContract.connect(depositor0).voteProposal(2, 1, 0, proposal2Votes, 0);
+    });
+
+    it("should lock the largest vote, not the sum", async () => {
+      expect(await stakedCelo.lockedVoteBalanceOf(depositor0.address)).to.eq(proposal1Votes);
+      expect(await voteContract.getLockedStCeloInVoting(depositor0.address)).to.eq(proposal1Votes);
+      await expect(stakedCelo.unlockVoteBalance(depositor0.address)).revertedWith(
+        `NothingToUnlock("${depositor0.address}")`
+      );
+    });
+
+    it("should keep the other proposal's vote locked after one expires", async () => {
+      const referendumDuration = await voteContract.getReferendumDuration();
+      const proposal1End = (await voteContract.proposalTimestamps(1)).add(referendumDuration);
+      const proposal2End = (await voteContract.proposalTimestamps(2)).add(referendumDuration);
+      expect(proposal2End).to.be.gt(proposal1End.add(1));
+      await mineAt(proposal1End.toNumber() + 1);
+
+      await stakedCelo.unlockVoteBalance(depositor0.address);
+
+      expect(await stakedCelo.lockedVoteBalanceOf(depositor0.address)).to.eq(proposal2Votes);
+      expect(await voteContract.getVotedStillRelevantProposals(depositor0.address)).to.deep.eq([
+        BigNumber.from(2),
+      ]);
+    });
+  });
+
+  describe("upgrade from the previous Vote with a live proposal", () => {
+    const amountOfCeloToDeposit = hre.web3.utils.toWei("10");
+    let stakedCelo: StakedCelo;
+    let referendumDuration: number;
+
+    async function upgradeVoteTo(contractName: string) {
+      const implementation = await (await hre.ethers.getContractFactory(contractName)).deploy();
+      await voteContract.connect(owner).upgradeTo(implementation.address);
+      return (await voteContract.getVersionNumber()).map((n) => n.toNumber());
+    }
+
+    beforeEach(async () => {
+      stakedCelo = await hre.ethers.getContract("StakedCelo");
+      referendumDuration = (await voteContract.getReferendumDuration()).toNumber();
+      await depositAndActivate(depositor0, amountOfCeloToDeposit);
+      expect(await upgradeVoteTo("MockPreviousVote")).to.deep.eq([1, 1, 3, 0]);
+    });
+
+    it("should keep storage and lock votes until the referendum ends", async () => {
+      const yesVotes = hre.web3.utils.toWei("7");
+      const noVotes = hre.web3.utils.toWei("2");
+      const abstainVotes = hre.web3.utils.toWei("1");
+      await proposeNewProposal();
+      await managerContract.connect(depositor0).voteProposal(1, 0, yesVotes, noVotes, abstainVotes);
+      const timestamp = await voteContract.proposalTimestamps(1);
+      const voteRecord = await voteContract.getVoteRecord(1);
+      const lockedBalance = await stakedCelo.lockedVoteBalanceOf(depositor0.address);
+      expect(timestamp).to.eq(await voteContract.getProposalTimestamp(1));
+      expect(lockedBalance).to.eq(amountOfCeloToDeposit);
+
+      expect(await upgradeVoteTo("Vote")).to.deep.eq([1, 1, 3, 1]);
+
+      expect(await voteContract.proposalTimestamps(1)).to.eq(timestamp);
+      expect(await voteContract.getVoteRecord(1)).to.deep.eq(voteRecord);
+      expect(await voteContract.getVotedStillRelevantProposals(depositor0.address)).to.deep.eq([
+        BigNumber.from(1),
+      ]);
+      expect(await voteContract.getLockedStCeloInVoting(depositor0.address)).to.eq(lockedBalance);
+
+      const yesRevotes = hre.web3.utils.toWei("6");
+      await managerContract.connect(depositor0).voteProposal(1, 0, yesRevotes, 0, 0);
+      await checkGovernanceTotalVotes(1, yesRevotes, 0, 0);
+      await stakedCelo.unlockVoteBalance(depositor0.address);
+      expect(await stakedCelo.lockedVoteBalanceOf(depositor0.address)).to.eq(yesRevotes);
+
+      await mineAt(timestamp.toNumber() + referendumDuration);
+      await expect(stakedCelo.callStatic.unlockVoteBalance(depositor0.address)).revertedWith(
+        `NothingToUnlock("${depositor0.address}")`
+      );
+      await mineAt(timestamp.toNumber() + referendumDuration + 1);
+      await stakedCelo.unlockVoteBalance(depositor0.address);
+      expect(await stakedCelo.lockedVoteBalanceOf(depositor0.address)).to.eq(0);
+      expect(await voteContract.getVotedStillRelevantProposals(depositor0.address)).to.be.empty;
+    });
+
+    // Known limitation: the upgrade does not repair a submission time cached by the previous
+    // version. Upgrade only when every live proposal's cached timestamp equals Governance's.
+    it("should keep a stale submission time cached by the previous version, so the voter can unlock before the referendum ends", async () => {
+      const submission = await proposeAndWaitInQueue();
+      await managerContract.connect(depositor0).voteProposal(1, 0, amountOfCeloToDeposit, 0, 0);
+      const dequeue = await voteContract.getProposalTimestamp(1);
+      expect(dequeue).to.be.gt(submission);
+      expect(await voteContract.proposalTimestamps(1)).to.eq(submission);
+
+      expect(await upgradeVoteTo("Vote")).to.deep.eq([1, 1, 3, 1]);
+
+      expect(await voteContract.proposalTimestamps(1)).to.eq(submission);
+      expect(await voteContract.getProposalTimestamp(1)).to.eq(dequeue);
+      await mineAt(submission + referendumDuration + 1);
+      expect(await governanceWrapper.getProposalStage(1)).to.eq("Referendum");
+      await stakedCelo.unlockVoteBalance(depositor0.address);
+      expect(await stakedCelo.lockedVoteBalanceOf(depositor0.address)).to.eq(0);
     });
   });
 

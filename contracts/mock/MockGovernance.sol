@@ -48,4 +48,11 @@ contract MockGovernance is IGovernance {
     function getReferendumStageDuration() external pure returns (uint256) {
         return 11;
     }
+
+    // solhint-disable-next-line no-empty-blocks
+    function dequeueProposalsIfReady() external {}
+
+    function isQueued(uint256) external pure returns (bool) {
+        return false;
+    }
 }
