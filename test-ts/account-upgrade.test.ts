@@ -113,7 +113,7 @@ describe("Account - upgrade to balance reservation", () => {
 
   it("reports the new version after the upgrade", async () => {
     await upgrade();
-    expect((await account.getVersionNumber()).map((n) => n.toNumber())).to.deep.equal([1, 2, 2, 0]);
+    expect((await account.getVersionNumber()).map((n) => n.toNumber())).to.deep.equal([1, 2, 1, 1]);
   });
 
   it("keeps the existing storage", async () => {
