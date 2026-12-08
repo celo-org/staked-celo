@@ -113,7 +113,7 @@ describe("Account - upgrade to balance reservation", () => {
 
   it("reports the new version after the upgrade", async () => {
     await upgrade();
-    expect((await account.getVersionNumber()).map((n) => n.toNumber())).to.deep.equal([1, 2, 1, 1]);
+    expect((await account.getVersionNumber()).map((n) => n.toNumber())).to.deep.equal([1, 2, 2, 0]);
   });
 
   it("keeps the existing storage", async () => {
@@ -169,17 +169,18 @@ describe("Account - upgrade to balance reservation", () => {
     expect(await account.totalReservedBalance()).to.equal(0);
   });
 
-  it("reserves balance for withdrawals booked after the upgrade", async () => {
+  it("reserves balance for the earlier withdrawals of a group too", async () => {
     const balanceGroup = groupAddresses[1];
     await upgrade();
-    const forty = parseUnits("40");
-    await account.connect(manager).scheduleVotes([balanceGroup], [forty], { value: forty });
+    await account.connect(manager).scheduleVotes([balanceGroup], [fifty], { value: fifty });
 
+    // The withdrawal booked before the upgrade is paid from the same balance,
+    // so reserving only the new 50 would leave one of the two unpaid.
     await account
       .connect(manager)
-      .scheduleWithdrawals(votesBeneficiary.address, [balanceGroup], [forty]);
+      .scheduleWithdrawals(votesBeneficiary.address, [balanceGroup], [fifty]);
 
-    expect(await account.reservedBalanceForGroup(balanceGroup)).to.equal(forty);
-    expect(await account.totalReservedBalance()).to.equal(forty);
+    expect(await account.reservedBalanceForGroup(balanceGroup)).to.equal(parseUnits("100"));
+    expect(await account.totalReservedBalance()).to.equal(parseUnits("100"));
   });
 });

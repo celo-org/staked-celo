@@ -116,7 +116,7 @@ describe("Account - realisable capacity & rescue", () => {
   }
 
   it("reports the new version", async () => {
-    expect((await account.getVersionNumber()).map((n) => n.toNumber())).to.deep.equal([1, 2, 1, 1]);
+    expect((await account.getVersionNumber()).map((n) => n.toNumber())).to.deep.equal([1, 2, 2, 0]);
   });
 
   describe("#getRealisableCeloForGroup() - root cause", () => {
