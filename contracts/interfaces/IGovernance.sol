@@ -22,4 +22,8 @@ interface IGovernance {
         );
 
     function getReferendumStageDuration() external view returns (uint256);
+
+    function dequeueProposalsIfReady() external;
+
+    function isQueued(uint256 proposalId) external view returns (bool);
 }

@@ -8,6 +8,7 @@ import { expect } from "chai";
 import { BigNumber } from "ethers";
 import { parseUnits } from "ethers/lib/utils";
 import hre from "hardhat";
+import { ACCOUNT_WITHDRAW } from "../lib/tasksNames";
 import { Account } from "../typechain-types/Account";
 import { DefaultStrategy } from "../typechain-types/DefaultStrategy";
 import { GroupHealth } from "../typechain-types/GroupHealth";
@@ -302,6 +303,112 @@ describe("e2e governance vote", () => {
 
     const depositor0StCeloVotedWith = await managerContract.toStakedCelo(depositor0VotedWeight);
     expect(lockedStakedCeloDepositor0).to.eq(depositor0StCeloVotedWith);
+  });
+
+  it("does not let one stCELO balance vote again after the queue submission time expires", async () => {
+    const stageDurations = await governanceWrapper.stageDurations();
+    const referendumDuration = stageDurations.Referendum.toNumber();
+    const dequeueFrequency = (await governanceWrapper.dequeueFrequency()).toNumber();
+    const governanceContract = governanceWrapper["contract"];
+    const proposalId = 1;
+    const index = 0;
+
+    const voterDeposit = parseUnits("6");
+    const withdrawerDeposit = parseUnits("12");
+    await managerContract.connect(depositor0).deposit({ value: voterDeposit });
+    await managerContract.connect(depositor1).deposit({ value: withdrawerDeposit });
+    await activateAndVoteTest();
+    await mineToNextEpoch(hre.web3);
+    await activateAndVoteTest();
+    const realVoteWeight = await voteContract.getVoteWeight(depositor0.address);
+
+    // Submit while the dequeue window is open and leave the proposal in the queue for a while.
+    await timeTravel(dequeueFrequency + 1);
+    const minDeposit = await governanceWrapper.minDeposit();
+    const proposal: Proposal = [
+      {
+        value: "0",
+        to: managerContract.address,
+        input: managerContract.interface.encodeFunctionData("owner"),
+      },
+    ];
+    await (
+      await governanceWrapper.propose(proposal, "http://www.descriptionUrl.com")
+    ).send({ from: depositor1.address, value: minDeposit.toString() });
+    const submissionTimestamp = await voteContract.getProposalTimestamp(proposalId);
+    await timeTravel(referendumDuration / 2);
+
+    // Zero-weight votes from addresses that later pass one balance around.
+    const voters: SignerWithAddress[] = [];
+    for (let i = 0; i < 3; i++) {
+      const [signer] = await randomSigner(parseUnits("10"));
+      voters.push(signer);
+    }
+    await stakedCeloContract.connect(depositor0).transfer(voters[0].address, voterDeposit);
+    for (let i = 0; i < voters.length; i++) {
+      await managerContract.connect(voters[i]).voteProposal(proposalId, index, 0, 0, 0);
+      const next = voters[(i + 1) % voters.length];
+      await stakedCeloContract.connect(voters[i]).transfer(next.address, voterDeposit);
+    }
+
+    // Past submission + referendum, but Governance is still in referendum.
+    const latestBlock = await hre.ethers.provider.getBlock("latest");
+    await timeTravel(
+      submissionTimestamp.toNumber() + referendumDuration + 1 - latestBlock.timestamp
+    );
+    expect(await governanceWrapper.getProposalStage(proposalId)).to.eq("Referendum");
+
+    const votedProposalsAfterCleanup = [];
+    for (const signer of voters) {
+      await managerContract.updateHistoryAndReturnLockedStCeloInVoting(signer.address);
+      votedProposalsAfterCleanup.push(
+        await voteContract.getVotedStillRelevantProposals(signer.address)
+      );
+    }
+
+    // Try to recycle the balance: vote, unlock, pass on.
+    for (let i = 0; i < voters.length; i++) {
+      const balance = await stakedCeloContract.balanceOf(voters[i].address);
+      if (balance.eq(0)) {
+        break;
+      }
+      const weight = await voteContract.getVoteWeight(voters[i].address);
+      await managerContract.connect(voters[i]).voteProposal(proposalId, index, weight, 0, 0);
+      try {
+        await (await stakedCeloContract.unlockVoteBalance(voters[i].address)).wait();
+      } catch (error) {
+        // Only the lock from this vote may stop the unlock; any other error fails the test.
+        expect((error as Error).message).to.include(`NothingToUnlock("${voters[i].address}")`);
+      }
+      const unlocked = await stakedCeloContract.balanceOf(voters[i].address);
+      if (unlocked.gt(0) && i + 1 < voters.length) {
+        await stakedCeloContract.connect(voters[i]).transfer(voters[i + 1].address, unlocked);
+      }
+    }
+
+    const voteTotals = await governanceContract.methods.getVoteTotals(proposalId).call();
+    const accountVotes = BigNumber.from(voteTotals[0]).add(voteTotals[1]).add(voteTotals[2]);
+    expect(
+      accountVotes.lte(realVoteWeight),
+      `Account votes ${accountVotes} exceed the real vote weight ${realVoteWeight}`
+    ).to.be.true;
+
+    for (const votedProposals of votedProposalsAfterCleanup) {
+      expect(votedProposals).to.deep.eq([BigNumber.from(proposalId)]);
+    }
+    await expect(stakedCeloContract.unlockVoteBalance(voters[0].address)).revertedWith(
+      `NothingToUnlock("${voters[0].address}")`
+    );
+
+    // The Account can still unlock CELO for a withdrawal.
+    await managerContract.connect(depositor1).withdraw(withdrawerDeposit);
+    await hre.run(ACCOUNT_WITHDRAW, {
+      beneficiary: depositor1.address,
+      account: "deployer",
+      useNodeAccount: true,
+    });
+    const { timestamps } = await accountContract.getPendingWithdrawals(depositor1.address);
+    expect(timestamps.length).to.be.gt(0);
   });
 
   it("vote proposal and change strategy", async () => {
